@@ -10,3 +10,4 @@ bin
 .envrc
 shell.nix
 *.dat
+_build/
