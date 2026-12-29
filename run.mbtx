@@ -1,0 +1,284 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+let all_bench : ReadOnlyArray[String] = [
+  "rbtree", "rbtree_ck", "deriv", "nqueens", "cfold",
+]
+
+///|
+priv enum TimeMode {
+  GnuTime(String, Array[String])
+  BsdTime
+}
+
+///|
+async fn print_usage() -> Unit {
+  @stdio.stdout.text.write(
+    "Usage: moon run run.mbtx [-- all | <benchmark>]\n\n" +
+    "Benchmarks: rbtree, rbtree_ck, deriv, nqueens, cfold\n",
+  )
+}
+
+///|
+async fn command_succeeds(program : String, args : Array[String]) -> Bool {
+  let res = @process.run(program, args, stdout=Discard, stderr=Discard, accepted_exit_code=_ => {
+    true
+  }) catch {
+    _ => return false
+  }
+  res.exit_code == 0
+}
+
+///|
+async fn detect_time_mode() -> TimeMode {
+  if command_succeeds("/usr/bin/env", ["time", "-f", "%e %M", "true"]) {
+    return GnuTime("/usr/bin/env", ["time", "-f", "%e %M"])
+  }
+  if command_succeeds("gtime", ["-f", "%e %M", "true"]) {
+    return GnuTime("gtime", ["-f", "%e %M"])
+  }
+  if command_succeeds("/usr/bin/time", ["-l", "true"]) {
+    return BsdTime
+  }
+  GnuTime("/usr/bin/env", ["time", "-f", "%e %M"])
+}
+
+///|
+async fn run_checked(
+  program : String,
+  args : Array[String],
+  cwd? : StringView,
+) -> Unit {
+  let res = @process.run(program, args, cwd?, stdout=Inherit, stderr=Inherit, accepted_exit_code=_ => {
+    true
+  })
+  if res.exit_code != 0 {
+    @env.exit(res.exit_code)
+  }
+}
+
+///|
+fn first_token(line : StringView) -> StringView {
+  let trimmed = line.trim()
+  for i in 0..<trimmed.length() {
+    let ch = trimmed[i]
+    if ch == ' ' || ch == '\t' {
+      return trimmed[:i]
+    }
+  }
+  trimmed
+}
+
+///|
+async fn emit_bsd_time_summary(stderr_text : String) -> Unit {
+  let mut in_stats = false
+  let mut elapsed : StringView = ""
+  let mut max_rss_kb : Int64 = 0L
+  for line in stderr_text.split("\n") {
+    if !in_stats &&
+      line.contains(" real ") &&
+      line.contains(" user ") &&
+      line.contains(" sys") {
+      in_stats = true
+      elapsed = first_token(line)
+      continue
+    }
+    if !in_stats {
+      if !line.is_empty() {
+        @stdio.stderr.text.write("\{line}\n")
+      }
+    } else if line.contains("maximum resident set size") {
+      let token = first_token(line)
+      let bytes = @string.parse_int64(token) catch { _ => 0L }
+      max_rss_kb = bytes / 1024L
+    }
+  }
+  if in_stats {
+    @stdio.stderr.text.write("\{elapsed} \{max_rss_kb}\n")
+  }
+}
+
+///|
+async fn run_timed(
+  time_mode : TimeMode,
+  label : String,
+  program : String,
+  args : Array[String],
+  out_file : String,
+) -> Unit {
+  @stdio.stdout.text.write(label)
+  match time_mode {
+    GnuTime(time_prog, time_args) => {
+      let full_args : Array[String] = []
+      for arg in time_args {
+        full_args.push(arg)
+      }
+      full_args.push(program)
+      for arg in args {
+        full_args.push(arg)
+      }
+      let res = @process.run(
+        time_prog,
+        full_args,
+        stdout=ToFile(out_file),
+        stderr=Inherit,
+        accepted_exit_code=_ => true,
+      )
+      if res.exit_code != 0 {
+        @env.exit(res.exit_code)
+      }
+    }
+    BsdTime => {
+      let full_args : Array[String] = ["-l", program]
+      for arg in args {
+        full_args.push(arg)
+      }
+      let res = @process.run(
+        "/usr/bin/time",
+        full_args,
+        stdout=ToFile(out_file),
+        stderr=Collect,
+        accepted_exit_code=_ => true,
+      )
+      emit_bsd_time_summary(res.stderr_text())
+      if res.exit_code != 0 {
+        @env.exit(res.exit_code)
+      }
+    }
+  }
+}
+
+///|
+async fn moonbit_artifact_path(
+  target : String,
+  bench : String,
+  ext : String,
+) -> String {
+  let build_path = "./moonbit/_build/\{target}/release/build/\{bench}/\{bench}.\{ext}"
+  if @fs.exists(build_path) {
+    return build_path
+  }
+  "./moonbit/target/\{target}/release/build/\{bench}/\{bench}.\{ext}"
+}
+
+///|
+async fn build_moonbit() -> Unit {
+  run_checked(
+    "moon",
+    ["build", "--target", "native", "--release"],
+    cwd="moonbit",
+  )
+  run_checked(
+    "moon",
+    ["build", "--target", "wasm-gc", "--release"],
+    cwd="moonbit",
+  )
+  run_checked("moon", ["build", "--target", "wasm", "--release"], cwd="moonbit")
+}
+
+///|
+async fn build_ocaml() -> Unit {
+  for bench in all_bench {
+    run_checked(
+      "ocamlopt.opt",
+      ["-O2", "\{bench}.ml", "-o", "\{bench}.exe"],
+      cwd="ocaml",
+    )
+  }
+}
+
+///|
+async fn build_java() -> Unit {
+  for bench in all_bench {
+    run_checked("javac", ["-d", "bin", "\{bench}.java"], cwd="java")
+  }
+}
+
+///|
+async fn build_swift() -> Unit {
+  for bench in all_bench {
+    run_checked(
+      "swiftc",
+      [
+        "-O",
+        "-whole-module-optimization",
+        "-o",
+        "\{bench}.exe",
+        "\{bench}.swift",
+      ],
+      cwd="swift",
+    )
+  }
+}
+
+///|
+async fn build() -> Unit {
+  @stdio.stdout.text.write("building MoonBit benchmarks...\n")
+  build_moonbit()
+  @stdio.stdout.text.write("building OCaml benchmarks...\n")
+  build_ocaml()
+  @stdio.stdout.text.write("building Java benchmarks...\n")
+  build_java()
+  @stdio.stdout.text.write("building Swift benchmarks...\n")
+  build_swift()
+}
+
+///|
+async fn run_bench(time_mode : TimeMode, bench : String) -> Unit {
+  let native_exe = moonbit_artifact_path("native", bench, "exe")
+  run_timed(time_mode, "native     : ", native_exe, [], "mbt.out")
+  if bench != "cfold" {
+    let wasm_gc = moonbit_artifact_path("wasm-gc", bench, "wasm")
+    run_timed(time_mode, "wasm-gc(v8): ", "moonrun", [wasm_gc], "wasm-gc.out")
+    if bench != "rbtree_ck" {
+      let wasm1 = moonbit_artifact_path("wasm", bench, "wasm")
+      run_timed(time_mode, "wasm1(v8)  : ", "moonrun", [wasm1], "wasm1.out")
+    }
+  }
+  run_timed(time_mode, "OCaml      : ", "./ocaml/\{bench}.exe", [], "ocaml.out")
+  let java_args : Array[String] = ["--class-path", "java/bin"]
+  if bench == "cfold" {
+    java_args.push("-Xss128M")
+  }
+  java_args.push(bench)
+  run_timed(time_mode, "java       : ", "java", java_args, "java.out")
+  run_timed(time_mode, "swift      : ", "./swift/\{bench}.exe", [], "swift.out")
+
+  run_checked("diff", ["--color", "ocaml.out", "mbt.out"])
+  if bench != "cfold" {
+    run_checked("diff", ["--color", "ocaml.out", "wasm-gc.out"])
+    if bench != "rbtree_ck" {
+      run_checked("diff", ["--color", "ocaml.out", "wasm1.out"])
+    }
+  }
+  run_checked("diff", ["--color", "ocaml.out", "java.out"])
+  run_checked("diff", ["--color", "ocaml.out", "swift.out"])
+}
+
+///|
+fn main {
+  let args = @env.args()
+  let target = if args.length() > 1 { args[1] } else { "" }
+  if target == "-h" || target == "--help" {
+    print_usage()
+    return
+  }
+  let time_mode = detect_time_mode()
+  build()
+  if target == "" || target == "all" {
+    for bench in all_bench {
+      @stdio.stdout.text.write("==== \{bench} ====\n")
+      run_bench(time_mode, bench)
+    }
+  } else {
+    run_bench(time_mode, target)
+  }
+}
